@@ -13,6 +13,8 @@ def scaffold_drug_disjoint_split(
     val_frac: float = 0.20,
     test_frac: float = 0.20,
     seed: int = 42,
+    pinned_test_drugs: set[str] | None = None,
+    pinned_test_scaffolds: set[str] | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, SplitSummary]:
     if abs((train_frac + val_frac + test_frac) - 1.0) > 1e-6:
         raise ValueError("train_frac + val_frac + test_frac must equal 1.0.")
@@ -54,10 +56,20 @@ def scaffold_drug_disjoint_split(
             scaffold_major_degree[sc_a] += 1
             scaffold_major_degree[sc_b] += 1
 
+    # Pin any externally held-out evaluation drugs & their Murcko scaffolds into the test partition
+    # so training never leaks any drug or scaffold from external benchmark holdout sets.
+    forced_test_scaffolds: set[str] = set()
+    if pinned_test_scaffolds:
+        forced_test_scaffolds.update(sc for sc in scaffolds if sc in pinned_test_scaffolds)
+    if pinned_test_drugs:
+        for sc, members in scaffold_to_drugs.items():
+            if members & pinned_test_drugs:
+                forced_test_scaffolds.add(sc)
+
     rng = random.Random(seed)
     tie_break = {sc: rng.random() for sc in scaffolds}
     ordered_scaffolds = sorted(
-        scaffolds,
+        (sc for sc in scaffolds if sc not in forced_test_scaffolds),
         key=lambda sc: (
             -scaffold_major_degree[sc],
             -scaffold_degree[sc],
@@ -77,14 +89,23 @@ def scaffold_drug_disjoint_split(
     split_drug_counts: dict[str, int] = {"train": 0, "val": 0, "test": 0}
     split_major_edges: dict[str, int] = {"train": 0, "val": 0, "test": 0}
 
+    for sc in sorted(forced_test_scaffolds):
+        split_scaffolds["test"].add(sc)
+        split_drug_counts["test"] += len(scaffold_to_drugs[sc])
+        split_major_edges["test"] += sum(
+            scaffold_major_adj[sc][other] for other in split_scaffolds["test"]
+        )
+
+    seed_targets = ("train", "val") if split_scaffolds["test"] else ("train", "val", "test")
+    seed_count = min(len(seed_targets), len(ordered_scaffolds))
     for split_name, seed_scaffold in zip(
-        ("train", "val", "test"), ordered_scaffolds[:3], strict=True
+        seed_targets[:seed_count], ordered_scaffolds[:seed_count], strict=True
     ):
         split_scaffolds[split_name].add(seed_scaffold)
         split_drug_counts[split_name] += len(scaffold_to_drugs[seed_scaffold])
         split_major_edges[split_name] += scaffold_major_adj[seed_scaffold].get(seed_scaffold, 0)
 
-    for sc in ordered_scaffolds[3:]:
+    for sc in ordered_scaffolds[seed_count:]:
         sc_size = len(scaffold_to_drugs[sc])
         eligible = [s for s in ("train", "val", "test") if split_drug_counts[s] < targets[s]]
         if not eligible:

@@ -13,7 +13,13 @@ from ml.ddi.data_prep import (
     prepare_ddinter_dataset,
 )
 from ml.ddi.features import DdiPairFeatureExtractor
-from ml.ddi.models import LightGbmDdiModel, TorchMlpDdiModel
+from ml.ddi.models import (
+    EnsembleDdiModel,
+    LightGbmDdiModel,
+    SiameseDdiModel,
+    SymmetrizedLightGbmDdiModel,
+    TorchMlpDdiModel,
+)
 from ml.ddi.schemas import DdiFeatureConfig
 from ml.ddi.splits import scaffold_drug_disjoint_split
 from ml.ddi.train import train_and_evaluate
@@ -162,9 +168,19 @@ async def test_train_mlflow_comparison_and_model_serialization_parity(tmp_path: 
     )
 
     assert artifact_path.exists()
-    assert result.winner_name in {"lightgbm", "torch_mlp"}
-    assert set(result.all_val_metrics.keys()) == {"lightgbm", "torch_mlp"}
-    assert set(result.all_test_metrics.keys()) == {"lightgbm", "torch_mlp"}
+    expected_models = {
+        "lightgbm",
+        "sym_lightgbm",
+        "torch_mlp",
+        "siamese_nn",
+        "ordinal_kernel_lgbm",
+        "kernel_lgbm",
+        "kernel_mlp",
+        "ensemble",
+    }
+    assert result.winner_name in expected_models
+    assert set(result.all_val_metrics.keys()) == expected_models
+    assert set(result.all_test_metrics.keys()) == expected_models
     assert result.manifest.split_summary.drug_overlap_count == 0
     assert result.manifest.split_summary.scaffold_overlap_count == 0
 
@@ -173,9 +189,9 @@ async def test_train_mlflow_comparison_and_model_serialization_parity(tmp_path: 
     assert loaded.manifest.feature_config.fp_bits == 256
 
     extractor = DdiPairFeatureExtractor(cfg)
-    x_sample, _ = extractor.extract_batch(
-        list(zip(df["smiles_a"].head(16), df["smiles_b"].head(16), strict=True))
-    )
+    sample_pairs = list(zip(df["smiles_a"].head(16), df["smiles_b"].head(16), strict=True))
+    x_sample, _ = extractor.extract_batch(sample_pairs)
+    mol_a_s, mol_b_s, sim_s, _ = extractor.extract_molecule_pairs_batch(sample_pairs)
     y_sample = np.asarray([0, 1, 2, 3] * 4, dtype=np.int64)
 
     models_to_verify: list[LightGbmDdiModel | TorchMlpDdiModel] = [
@@ -204,3 +220,42 @@ async def test_train_mlflow_comparison_and_model_serialization_parity(tmp_path: 
         save_ddi_artifact(saved_path, manifest, model)
         from_disk = load_ddi_artifact(saved_path)
         assert np.allclose(probs_before, from_disk.model.predict_proba(x_sample), atol=1e-5)
+
+    siamese = SiameseDdiModel(
+        single_mol_continuous_start=extractor.single_mol_continuous_start,
+        epochs=4,
+        seed=7,
+    )
+    siamese.fit_molecule_pairs(mol_a_s, mol_b_s, sim_s, y_sample, mol_a_s, mol_b_s, sim_s, y_sample)
+    siam_ab = siamese.predict_proba_molecule_pairs(mol_a_s, mol_b_s, sim_s)
+    siam_ba = siamese.predict_proba_molecule_pairs(mol_b_s, mol_a_s, sim_s)
+    assert np.allclose(siam_ab, siam_ba, atol=1e-5)
+    assert np.allclose(
+        siam_ab,
+        SiameseDdiModel.from_payload(siamese.to_payload()).predict_proba_molecule_pairs(
+            mol_a_s, mol_b_s, sim_s
+        ),
+        atol=1e-5,
+    )
+
+    sym_lgb = SymmetrizedLightGbmDdiModel(n_estimators=20, seed=7)
+    sym_lgb.fit_molecule_pairs(mol_a_s, mol_b_s, sim_s, y_sample, mol_a_s, mol_b_s, sim_s, y_sample)
+    sym_ab = sym_lgb.predict_proba_molecule_pairs(mol_a_s, mol_b_s, sim_s)
+    sym_ba = sym_lgb.predict_proba_molecule_pairs(mol_b_s, mol_a_s, sim_s)
+    assert np.allclose(sym_ab, sym_ba, atol=1e-5)
+
+    ensemble = EnsembleDdiModel.fit_from_val_predictions(
+        [
+            ("lightgbm", models_to_verify[0], models_to_verify[0].predict_proba(x_sample)),
+            ("siamese_nn", siamese, siam_ab),
+            ("sym_lightgbm", sym_lgb, sym_ab),
+        ],
+        y_sample,
+    )
+    ens_ab = ensemble.predict_proba_full(x_sample, mol_a_s, mol_b_s, sim_s)
+    ens_ba = ensemble.predict_proba_full(x_sample, mol_b_s, mol_a_s, sim_s)
+    assert np.allclose(ens_ab, ens_ba, atol=1e-5)
+    ens_reloaded = EnsembleDdiModel.from_payload(ensemble.to_payload())
+    assert np.allclose(
+        ens_ab, ens_reloaded.predict_proba_full(x_sample, mol_a_s, mol_b_s, sim_s), atol=1e-5
+    )

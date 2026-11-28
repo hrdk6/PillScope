@@ -44,6 +44,7 @@ PUBCHEM_SMILES_URL_TEMPLATE = (
     "https://pubchem.ncbi.nlm.nih.gov/rest/pug/compound/name/{name}"
     "/property/CanonicalSMILES,IsomericSMILES/JSON"
 )
+CHEMBL_MOLECULE_BATCH_URL = "https://www.ebi.ac.uk/chembl/api/data/molecule.json"
 
 _LEVEL_MAP: dict[str, SeverityLabel] = {
     "major": "MAJOR",
@@ -66,10 +67,25 @@ class SmilesLookupResult:
     status: str
 
 
-def canonicalize_smiles(raw_smiles: str | None) -> str | None:
+def canonicalize_smiles(raw_smiles: str | None, *, strip_salts: bool = False) -> str | None:
     if not raw_smiles or not raw_smiles.strip():
         return None
-    mol = Chem.MolFromSmiles(raw_smiles.strip())
+    cleaned = raw_smiles.strip()
+    if strip_salts and "." in cleaned:
+        fragments = [frag for frag in cleaned.split(".") if frag]
+        best_frag: str | None = None
+        best_atoms = -1
+        for frag in fragments:
+            frag_mol = Chem.MolFromSmiles(frag)
+            if frag_mol is None:
+                continue
+            heavy = int(frag_mol.GetNumHeavyAtoms())
+            if heavy > best_atoms:
+                best_atoms = heavy
+                best_frag = frag
+        if best_frag is not None and best_atoms >= 3:
+            cleaned = best_frag
+    mol = Chem.MolFromSmiles(cleaned)
     if mol is None:
         return None
     return str(Chem.MolToSmiles(mol, canonical=True))
@@ -234,7 +250,12 @@ class PubChemSmilesResolver:
             self._cache.put(result)
         return result
 
-    async def resolve_many(self, drug_names: list[str]) -> dict[str, str]:
+    async def resolve_many(
+        self,
+        drug_names: list[str],
+        *,
+        use_chembl_batch: bool = True,
+    ) -> dict[str, str]:
         unique_names = sorted({normalize_canonical_salt(n) for n in drug_names if n.strip()})
         resolved: dict[str, str] = {}
         if self._external_client is not None:
@@ -244,16 +265,90 @@ class PubChemSmilesResolver:
                     resolved[name] = res.smiles
             return resolved
 
-        async with httpx.AsyncClient(timeout=20.0) as client:
+        missing: list[str] = []
+        for name in unique_names:
+            cached = self._cache.get(name)
+            if cached is not None:
+                if cached.smiles:
+                    resolved[name] = cached.smiles
+            elif not self._offline:
+                missing.append(name)
+
+        if self._offline or not missing:
+            return resolved
+
+        async with httpx.AsyncClient(timeout=25.0) as client:
+            if use_chembl_batch and missing:
+                chembl_hits = await self._fetch_batch_from_chembl(client, missing)
+                for name, smi in chembl_hits.items():
+                    self._cache.put(
+                        SmilesLookupResult(
+                            canonical_name=name,
+                            smiles=smi,
+                            cid=None,
+                            status="chembl_ok",
+                        )
+                    )
+                    resolved[name] = smi
+                missing = [n for n in missing if n not in resolved]
+
             self._external_client = client
             try:
-                for name in unique_names:
+                for idx, name in enumerate(missing, start=1):
                     res = await self.resolve_one(name)
                     if res.smiles:
                         resolved[name] = res.smiles
+                    if idx % 100 == 0 or idx == len(missing):
+                        logger.info(
+                            "pubchem_smiles_progress",
+                            processed=idx,
+                            remaining=len(missing) - idx,
+                            total_resolved=len(resolved),
+                        )
             finally:
                 self._external_client = None
         return resolved
+
+    async def _fetch_batch_from_chembl(
+        self,
+        client: httpx.AsyncClient,
+        canonical_names: list[str],
+        batch_size: int = 50,
+    ) -> dict[str, str]:
+        found: dict[str, str] = {}
+        upper_to_canon = {name.upper(): name for name in canonical_names}
+        upper_names = list(upper_to_canon.keys())
+        for start in range(0, len(upper_names), batch_size):
+            batch = upper_names[start : start + batch_size]
+            try:
+                response = await client.get(
+                    CHEMBL_MOLECULE_BATCH_URL,
+                    params={
+                        "pref_name__in": ",".join(batch),
+                        "limit": len(batch) * 2,
+                    },
+                )
+            except httpx.HTTPError:
+                continue
+            if response.status_code != 200:
+                continue
+            payload = response.json()
+            for mol in payload.get("molecules", []):
+                pref = str(mol.get("pref_name") or "").upper()
+                canon_name = upper_to_canon.get(pref)
+                if not canon_name or canon_name in found:
+                    continue
+                structs = mol.get("molecule_structures") or {}
+                raw_smi = structs.get("canonical_smiles")
+                canonical = canonicalize_smiles(raw_smi, strip_salts=True)
+                if canonical:
+                    found[canon_name] = canonical
+        logger.info(
+            "chembl_batch_smiles_complete",
+            requested=len(canonical_names),
+            resolved=len(found),
+        )
+        return found
 
     async def _fetch_from_pubchem(
         self,
@@ -287,7 +382,7 @@ class PubChemSmilesResolver:
                         or first.get("ConnectivitySMILES")
                         or first.get("SMILES")
                     )
-                    canonical = canonicalize_smiles(raw_smiles)
+                    canonical = canonicalize_smiles(raw_smiles, strip_salts=True)
                     cid = first.get("CID")
                     if canonical:
                         return SmilesLookupResult(
@@ -464,20 +559,65 @@ def _sample_negative_pairs(
     resolved_drugs: list[str],
     target_count: int,
     seed: int,
+    drug_degrees: dict[str, int] | None = None,
 ) -> list[dict[str, Any]]:
     if target_count <= 0 or len(resolved_drugs) < 2:
         return []
 
     rng = random.Random(seed)
-    candidates: list[tuple[str, str]] = []
     sorted_drugs = sorted(resolved_drugs)
-    for idx, drug_a in enumerate(sorted_drugs):
-        for drug_b in sorted_drugs[idx + 1 :]:
-            if (drug_a, drug_b) not in existing_pairs:
-                candidates.append((drug_a, drug_b))
+    n_drugs = len(sorted_drugs)
+    max_possible = (n_drugs * (n_drugs - 1)) // 2
 
-    rng.shuffle(candidates)
-    selected = candidates[:target_count]
+    # For small drug graphs, enumerate cleanly; for large graphs, sample directly to avoid O(N^2)
+    # memory and include degree-matched hard negatives alongside uniform background negatives.
+    selected: list[tuple[str, str]] = []
+    chosen: set[tuple[str, str]] = set()
+
+    if max_possible <= 250_000 and drug_degrees is None:
+        candidates = [
+            (drug_a, drug_b)
+            for idx, drug_a in enumerate(sorted_drugs)
+            for drug_b in sorted_drugs[idx + 1 :]
+            if (drug_a, drug_b) not in existing_pairs
+        ]
+        rng.shuffle(candidates)
+        selected = candidates[:target_count]
+    else:
+        weights = (
+            [max(float(drug_degrees.get(d, 1)), 1.0) ** 0.75 for d in sorted_drugs]
+            if drug_degrees
+            else [1.0] * n_drugs
+        )
+        hard_target = target_count // 2 if drug_degrees else 0
+        max_attempts = max(target_count * 25, 10_000)
+
+        attempts = 0
+        while len(selected) < hard_target and attempts < max_attempts:
+            attempts += 1
+            a, b = rng.choices(sorted_drugs, weights=weights, k=2)
+            if a == b:
+                continue
+            pair = (a, b) if a < b else (b, a)
+            if pair in existing_pairs or pair in chosen:
+                continue
+            chosen.add(pair)
+            selected.append(pair)
+
+        attempts = 0
+        while len(selected) < target_count and attempts < max_attempts:
+            attempts += 1
+            idx_a = rng.randrange(n_drugs)
+            idx_b = rng.randrange(n_drugs)
+            if idx_a == idx_b:
+                continue
+            a, b = sorted_drugs[idx_a], sorted_drugs[idx_b]
+            pair = (a, b) if a < b else (b, a)
+            if pair in existing_pairs or pair in chosen:
+                continue
+            chosen.add(pair)
+            selected.append(pair)
+
     return [
         {
             "salt_a": a,
@@ -508,9 +648,14 @@ async def prepare_ddinter_dataset(
         seeded = load_smiles_seed_csv(smiles_seed_csv)
         cache.bulk_seed(seeded, source_status="seeded")
 
-    raw_records, inline_smiles = parse_ddinter_csv_files(input_paths)
+    all_parsed_records, inline_smiles = parse_ddinter_csv_files(input_paths, drop_unknown=False)
     if inline_smiles:
         cache.bulk_seed(inline_smiles, source_status="inline_csv")
+
+    # Preserve ALL known interacting pairs (including Level='Unknown') so negative sampling
+    # never falsely labels a known ungraded DDInter interaction as 'NONE'.
+    existing_keys = {(r["salt_a"], r["salt_b"]) for r in all_parsed_records}
+    raw_records = [r for r in all_parsed_records if r["severity"] != "UNKNOWN"]
 
     degree: dict[str, int] = {}
     for rec in raw_records:
@@ -528,10 +673,11 @@ async def prepare_ddinter_dataset(
     )
     smiles_map = await resolver.resolve_many(all_drugs)
 
-    existing_keys = {(r["salt_a"], r["salt_b"]) for r in raw_records}
     if negative_ratio > 0:
         positive_resolved = [
-            r for r in raw_records if r["salt_a"] in smiles_map and r["salt_b"] in smiles_map
+            r
+            for r in raw_records
+            if r["severity"] != "NONE" and r["salt_a"] in smiles_map and r["salt_b"] in smiles_map
         ]
         target_negatives = round(len(positive_resolved) * negative_ratio)
         neg_records = _sample_negative_pairs(
@@ -539,6 +685,7 @@ async def prepare_ddinter_dataset(
             resolved_drugs=list(smiles_map.keys()),
             target_count=target_negatives,
             seed=seed,
+            drug_degrees=degree,
         )
         raw_records.extend(neg_records)
 

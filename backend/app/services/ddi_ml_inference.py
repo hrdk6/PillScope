@@ -9,7 +9,13 @@ from backend.app.core.config import Settings, get_settings
 from backend.app.services.drug_normalizer import normalize_canonical_salt
 from ml.ddi.artifact import LoadedDdiArtifact, load_ddi_artifact
 from ml.ddi.features import DdiPairFeatureExtractor
-from ml.ddi.models import apply_safety_thresholds
+from ml.ddi.models import (
+    EnsembleDdiModel,
+    OrdinalLightGbmDdiModel,
+    SiameseDdiModel,
+    SymmetrizedLightGbmDdiModel,
+    apply_safety_thresholds,
+)
 from ml.ddi.schemas import (
     INDEX_TO_LABEL,
     SEVERITY_LABELS,
@@ -73,6 +79,7 @@ class DdiMlInferenceService:
         self._manifest: ArtifactManifest = loaded_artifact.manifest
         self._model = loaded_artifact.model
         self._extractor = DdiPairFeatureExtractor(self._manifest.feature_config)
+        self._kernel_featurizer = loaded_artifact.kernel_featurizer
         self._major_threshold = (
             major_threshold_override
             if major_threshold_override is not None
@@ -118,11 +125,36 @@ class DdiMlInferenceService:
             smiles_pairs.append((pair.smiles_a, pair.smiles_b))
 
         try:
-            features, tanimotos = self._extractor.extract_batch(smiles_pairs)
+            if isinstance(self._model, EnsembleDdiModel):
+                features, tanimotos = self._extractor.extract_batch(smiles_pairs)
+                mol_a, mol_b, sim, _ = self._extractor.extract_molecule_pairs_batch(smiles_pairs)
+                kernel_feats = (
+                    self._kernel_featurizer.transform_pairs(smiles_pairs)
+                    if self._kernel_featurizer is not None
+                    else None
+                )
+                probs = self._model.predict_proba_full(
+                    features, mol_a, mol_b, sim, kernel_features=kernel_feats
+                )
+            elif isinstance(self._model, OrdinalLightGbmDdiModel) or self._manifest.model_name in {
+                "kernel_lgbm",
+                "kernel_mlp",
+            }:
+                if self._kernel_featurizer is None:
+                    raise RuntimeError("Kernel-based DDI artifact missing kernel_featurizer.")
+                _, tanimotos = self._extractor.extract_batch(smiles_pairs)
+                kernel_feats = self._kernel_featurizer.transform_pairs(smiles_pairs)
+                probs = self._model.predict_proba(kernel_feats)
+            elif isinstance(self._model, (SiameseDdiModel, SymmetrizedLightGbmDdiModel)):
+                mol_a, mol_b, sim, tanimotos = self._extractor.extract_molecule_pairs_batch(
+                    smiles_pairs
+                )
+                probs = self._model.predict_proba_molecule_pairs(mol_a, mol_b, sim)
+            else:
+                features, tanimotos = self._extractor.extract_batch(smiles_pairs)
+                probs = self._model.predict_proba(features)
         except ValueError as exc:
             raise InvalidSmilesError(str(exc)) from exc
-
-        probs = self._model.predict_proba(features)
         pred_indices = apply_safety_thresholds(
             probs=probs,
             major_threshold=self._major_threshold,
